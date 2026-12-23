@@ -1,6 +1,6 @@
-# OpenCap 5 · 本地离线会议录制、快剪与 AI 纪要工作台
+# OpenCap 5 · 本地离线会议录制、快剪与 AI 纪要工作台 `#AwAUI24H`
 
-> `#AwAUI24H` · 基于 **AwAUI 0.3.8 + AwA.Arc 0.3.3 + .NET 11** 纯 C# 自绘 UI 引擎打造的本地优先桌面会议工作台：**无 WebView、零遥测、音视频不出本机**，支持 3–4 小时超长会议离线录制、实时转写、实时声纹分人、文字快剪、多段拼接与 AI 结构化纪要。
+> 基于 **AwAUI 0.3.8 + AwA.Arc 0.3.3 + .NET 11** 纯 C# 自绘 UI 引擎打造的本地优先桌面会议工作台：**无 WebView、零遥测、音视频不出本机**，支持 3–4 小时超长会议离线录制、实时转写、实时声纹分人、文字快剪、多段拼接与 AI 结构化纪要。
 >
 > **项目来源说明**：本仓库是作者本人开源项目 [`NOBB2333/meeting_summary`](https://github.com/NOBB2333/meeting_summary) 的 **AwAUI 彻底重写版本（OpenCap 5）**——UI 层与存储层完全基于 AwAUI 0.3.8 + AwA.Arc 0.3.3 重新设计与编写，精简移除了原跨平台冗余模块，并非第三方项目换皮或 Fork。
 
@@ -128,4 +128,4 @@ OpenCap.slnx
   - [org.k2fsa.sherpa.onnx](https://github.com/k2-fsa/sherpa-onnx)（`1.13.8`）— 本地语音识别、Silero VAD、标点与声纹
   - FFmpeg 9 / `DevEnvy.FFmpeg.Binaries.GPLv3.Runtime.win-x64` — 音视频封装、裁剪、拼接与 `anlmdn` 降噪
   - `Microsoft.Data.Sqlite`（`10.0.14`）— 本地会议检索索引
-  - 完整许可说明见 [LICENSE](LICENSE) 与 [THIRD_PARTY.md](THIRD_PARTY.md)（GPL-3.0-or-later）。
+  - 本项目源码采用 **MIT License**，详见 [LICENSE](LICENSE)；第三方组件（如 FFmpeg GPLv3 二进制运行时）各自遵循其原始许可，详见 [THIRD_PARTY.md](THIRD_PARTY.md)。

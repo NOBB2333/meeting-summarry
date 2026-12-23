@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><IsAotCompatible>true</IsAotCompatible><AllowUnsafeBlocks>true</AllowUnsafeBlocks></PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="org.k2fsa.sherpa.onnx" />
+    <ProjectReference Include="../OpenCap.Core/OpenCap.Core.csproj" />
+    <ProjectReference Include="../OpenCap.Media/OpenCap.Media.csproj" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,13 @@
+# Local references, performance artifacts and user data are never shipped.
+reference/
+benchmarks/results/
+**/bin/
+**/obj/
+.vs/
+.DS_Store
+*.user
+Pasted *.fileloc
+artifacts/
+dist/
+release/
+TestResults/

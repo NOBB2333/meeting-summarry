@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><IsAotCompatible>true</IsAotCompatible></PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../OpenCap.Core/OpenCap.Core.csproj" />
+    <ProjectReference Include="../OpenCap.Media/OpenCap.Media.csproj" />
+  </ItemGroup>
+</Project>

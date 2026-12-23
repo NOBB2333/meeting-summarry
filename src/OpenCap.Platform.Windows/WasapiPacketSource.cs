@@ -1,0 +1,418 @@
+using System.Runtime.InteropServices;
+using System.Diagnostics;
+using System.Runtime.ExceptionServices;
+using OpenCap.Platform;
+
+namespace OpenCap.Platform.Windows;
+
+/// <summary>Owns WASAPI COM interfaces on one capture thread and copies each native packet before releasing it.</summary>
+internal sealed unsafe partial class WasapiPacketSource(bool loopback, string? requestedDevice = null, Action<string, string>? actualChanged = null, Action<string>? failureChanged = null) : IStopDrainingAudioPacketSource
+{
+    private static readonly Guid AudioClientInterface = new("1cb9ad4c-dbfa-4c32-b178-c2f568a703b2");
+    private static readonly Guid CaptureClientInterface = new("c8adbd64-e71e-48a0-a4de-185c395cd317");
+    private static readonly Guid RenderClientInterface = new("f294acfc-3146-4483-a7bf-addca7c260e2");
+    private nint _enumerator, _device, _client, _capture, _renderClient, _renderService;
+    private uint _renderBufferFrames;
+    private bool _comInitialized, _running, _disposed, _continuityKnown = true, _haveTimestamp, _haveDevicePosition;
+    private bool _hostClockReliable = true, _drainStarted, _drainComplete;
+    private bool _switching, _requireSwitchTimestamp, _markNextBlock;
+    private string? _actualId;
+    private long _lastDefaultCheck;
+    private int _switches;
+    private int _ownerThread, _packetFrames, _packetOffset;
+    private float[]? _packet;
+    private ulong _firstQpc, _lastDeviceEnd;
+    private long _packetStart, _nextSample;
+    private Exception? _disposeFailure;
+    private ExceptionDispatchInfo? _deferredFailure;
+
+    public string SourceId => loopback ? "system" : "microphone";
+    public bool UpstreamContinuityKnown => _continuityKnown;
+    public bool PreserveInFlightPacketOnStop => true;
+    public long? HostOriginMicroseconds => _haveTimestamp && _hostClockReliable && _firstQpc / 10 <= long.MaxValue
+        ? (long)(_firstQpc / 10) : null;
+    public string CompletionNotice => (loopback
+        ? "WASAPI 系统回环包含本应用播放，长静音可能保留未完成分片。"
+        : "WASAPI 麦克风录制。") + (_switches > 0 ? $" 默认设备切换 {_switches} 次，切换间隔按设备时钟记录。" : "")
+        + (_drainComplete ? " 停止时已读取可用缓冲；上游连续性尚未核验。" : " 停止尾部连续性尚未核验。");
+
+    [StructLayout(LayoutKind.Sequential, Pack = 2)]
+    internal struct WaveFormat
+    {
+        public ushort FormatTag, Channels;
+        public uint SampleRate, BytesPerSecond;
+        public ushort BlockAlign, BitsPerSample, ExtraSize;
+    }
+
+    [LibraryImport("ole32.dll", EntryPoint = "CoInitializeEx")] private static partial int CoInitializeEx(nint reserved, uint flags);
+    [LibraryImport("ole32.dll", EntryPoint = "CoUninitialize")] private static partial void CoUninitialize();
+
+    public CapturedAudioPacket Read(float[] left, float[] right, CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_drainStarted) throw new InvalidOperationException("WASAPI 已经停止，不能继续读取实时音频。");
+        try
+        {
+            if (_ownerThread == 0) Initialize();
+            if (_ownerThread != Environment.CurrentManagedThreadId) throw new InvalidOperationException("WASAPI 必须在创建接口的线程读取。");
+            if (_deferredFailure is not null) return ReadPendingOrThrow(left, right);
+            if (!_switching && requestedDevice is null && Stopwatch.GetElapsedTime(_lastDefaultCheck) >= TimeSpan.FromSeconds(2))
+                CheckDefault();
+            if (_switching)
+            {
+                CapturedAudioPacket drained = ReadCore(left, right, cancellationToken, waitForInput: false);
+                if (drained.Frames > 0) return drained;
+                CloseDevice();
+                OpenDevice();
+                _switching = false;
+                _requireSwitchTimestamp = true;
+                _markNextBlock = true;
+                _switches++;
+            }
+            return ReadCore(left, right, cancellationToken, waitForInput: true);
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            failureChanged?.Invoke(error.Message);
+            if (_deferredFailure is null && _packetOffset < _packetFrames)
+            {
+                // The native packet was already copied and released. A later
+                // default-device query or stop failure must not discard its tail.
+                _deferredFailure = ExceptionDispatchInfo.Capture(error);
+                return ReadPendingOrThrow(left, right);
+            }
+            throw;
+        }
+    }
+
+    public void StopCapture()
+    {
+        try { StopCaptureCore(); }
+        catch (Exception error) { failureChanged?.Invoke(error.Message); throw; }
+    }
+
+    private void StopCaptureCore()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_ownerThread != 0 && _ownerThread != Environment.CurrentManagedThreadId)
+            throw new InvalidOperationException("WASAPI 必须在采集线程停止。");
+        if (_drainStarted) return;
+        if (_deferredFailure is not null) { _drainStarted = true; return; }
+        if (_running)
+        {
+            Check(((delegate* unmanaged[Stdcall]<nint, int>)Vtable(_client)[11])(_client), "停止音频设备");
+            _running = false;
+        }
+        StopSilenceKeepalive();
+        _drainStarted = true;
+    }
+
+    public CapturedAudioPacket ReadBuffered(float[] left, float[] right)
+    {
+        try { return ReadBufferedCore(left, right); }
+        catch (Exception error) { failureChanged?.Invoke(error.Message); throw; }
+    }
+
+    private CapturedAudioPacket ReadBufferedCore(float[] left, float[] right)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (!_drainStarted) throw new InvalidOperationException("必须先停止 WASAPI 才能读取剩余音频。");
+        if (_ownerThread == 0) { _drainComplete = true; return new CapturedAudioPacket(0, _nextSample); }
+        if (_ownerThread != Environment.CurrentManagedThreadId) throw new InvalidOperationException("WASAPI 必须在采集线程读取剩余音频。");
+        if (_deferredFailure is not null) return ReadPendingOrThrow(left, right);
+        CapturedAudioPacket packet = ReadCore(left, right, CancellationToken.None, waitForInput: false);
+        if (packet.Frames == 0)
+        {
+            if (_switching || _requireSwitchTimestamp)
+                throw new InvalidDataException("停止时设备切换时间尚未核验；已排空的音频保留为不完整分片。");
+            _drainComplete = true;
+        }
+        return packet;
+    }
+
+    private CapturedAudioPacket ReadPendingOrThrow(float[] left, float[] right)
+    {
+        if (_packetOffset < _packetFrames) return ReadCore(left, right, CancellationToken.None, waitForInput: false);
+        _deferredFailure!.Throw();
+        throw new InvalidOperationException("WASAPI 音频设备中断。");
+    }
+
+    private CapturedAudioPacket ReadCore(float[] left, float[] right, CancellationToken cancellationToken, bool waitForInput)
+    {
+        if (_packetOffset >= _packetFrames)
+        {
+            if (waitForInput) PumpSilenceKeepalive();
+            if (_packet is not null && _packetFrames > 0) Array.Clear(_packet, 0, checked(_packetFrames * 2));
+            _packetOffset = _packetFrames = 0;
+            uint available = 0;
+            Check(((delegate* unmanaged[Stdcall]<nint, uint*, int>)Vtable(_capture)[5])(_capture, &available), "查询音频包");
+            if (available == 0)
+            {
+                if (waitForInput)
+                {
+                    cancellationToken.WaitHandle.WaitOne(10);
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+                return new CapturedAudioPacket(0, _nextSample);
+            }
+            nint data = 0;
+            uint frames = 0, flags = 0;
+            ulong devicePosition = 0, qpcPosition = 0;
+            Check(((delegate* unmanaged[Stdcall]<nint, nint*, uint*, uint*, ulong*, ulong*, int>)Vtable(_capture)[3])
+                (_capture, &data, &frames, &flags, &devicePosition, &qpcPosition), "读取音频包");
+            if (frames == 0) return new CapturedAudioPacket(0, _nextSample);
+            try
+            {
+                if (_packet is null || frames > _packet.Length / 2 || frames > int.MaxValue / 2)
+                    throw new InvalidDataException("WASAPI 音频包超过缓冲区上限。");
+                int count = checked((int)frames * 2);
+                if ((flags & 2) != 0) Array.Clear(_packet, 0, count);
+                else
+                {
+                    if (data == 0) throw new InvalidDataException("WASAPI 音频包没有采样数据。");
+                    new ReadOnlySpan<float>((void*)data, count).CopyTo(_packet);
+                }
+                if ((flags & 1) != 0) _continuityKnown = false;
+                if (_requireSwitchTimestamp && ((flags & 4) != 0 || qpcPosition == 0 || qpcPosition < _firstQpc))
+                    throw new InvalidDataException("切换后的 WASAPI 设备时间无法核验；原始分片已保留。");
+                if ((flags & 4) != 0 || qpcPosition == 0) { _continuityKnown = false; _hostClockReliable = false; }
+                if (_haveDevicePosition && devicePosition != _lastDeviceEnd) _continuityKnown = false;
+                _lastDeviceEnd = checked(devicePosition + frames);
+                _haveDevicePosition = true;
+                long start = _nextSample;
+                if ((flags & 4) == 0 && qpcPosition > 0)
+                {
+                    if (!_haveTimestamp) { if (_nextSample != 0) _hostClockReliable = false; _firstQpc = qpcPosition; _haveTimestamp = true; }
+                    if (qpcPosition < _firstQpc) { _continuityKnown = false; _hostClockReliable = false; }
+                    else
+                    {
+                        long estimated = checked((long)(((Int128)(qpcPosition - _firstQpc) * 48_000 + 5_000_000) / 10_000_000));
+                        long difference = checked(estimated - _nextSample);
+                        if (_requireSwitchTimestamp && difference < 0)
+                            throw new InvalidDataException("切换后的 WASAPI 设备时间早于旧音频尾部；原始分片已保留。");
+                        if (_requireSwitchTimestamp && difference > 0) start = estimated;
+                        else if (Math.Abs((decimal)difference) <= 240) start = _nextSample;
+                        else if (difference > 0) start = estimated;
+                        else
+                        {
+                            if (_requireSwitchTimestamp) throw new InvalidDataException("切换后的 WASAPI 设备时间倒退；原始分片已保留。");
+                            _continuityKnown = false; _hostClockReliable = false; start = _nextSample;
+                        }
+                    }
+                }
+                _requireSwitchTimestamp = false;
+                _packetStart = start;
+                _packetFrames = checked((int)frames);
+                _nextSample = checked(start + frames);
+            }
+            finally { Check(((delegate* unmanaged[Stdcall]<nint, uint, int>)Vtable(_capture)[4])(_capture, frames), "释放音频包"); }
+        }
+        int take = Math.Min(Math.Min(left.Length, right.Length), _packetFrames - _packetOffset);
+        if (take <= 0) throw new InvalidDataException("WASAPI 音频块长度无效。");
+        for (int index = 0; index < take; index++)
+        {
+            left[index] = _packet![(_packetOffset + index) * 2];
+            right[index] = _packet[(_packetOffset + index) * 2 + 1];
+        }
+        long position = checked(_packetStart + _packetOffset);
+        _packetOffset += take;
+        bool newSegment = _markNextBlock;
+        _markNextBlock = false;
+        return new CapturedAudioPacket(take, position, StartNewSegment: newSegment);
+    }
+
+    private void Initialize()
+    {
+        _ownerThread = Environment.CurrentManagedThreadId;
+        try
+        {
+            int initialization = CoInitializeEx(0, 0);
+            if (initialization >= 0) _comInitialized = true;
+            else if (initialization != unchecked((int)0x80010106)) Check(initialization, "初始化 COM");
+            _enumerator = WasapiDevices.CreateEnumerator();
+            OpenDevice();
+            _lastDefaultCheck = Stopwatch.GetTimestamp();
+        }
+        catch
+        {
+            try { Dispose(); } catch (Exception) { }
+            throw;
+        }
+    }
+
+    private void CheckDefault()
+    {
+        _lastDefaultCheck = Stopwatch.GetTimestamp();
+        nint current = WasapiDevices.OpenEndpoint(_enumerator, loopback, null);
+        string id;
+        try { id = WasapiDevices.GetId(current); }
+        finally { WasapiDevices.Release(ref current); }
+        if (id == _actualId) return;
+        if (!_haveTimestamp || !_hostClockReliable)
+            throw new InvalidDataException("默认音频设备已变化，但旧设备时钟无法核验；原始分片已保留。");
+        Check(((delegate* unmanaged[Stdcall]<nint, int>)Vtable(_client)[11])(_client), "停止旧音频设备");
+        _running = false;
+        _switching = true;
+    }
+
+    private void OpenDevice()
+    {
+        _device = WasapiDevices.OpenEndpoint(_enumerator, loopback, requestedDevice);
+        _actualId = WasapiDevices.GetId(_device);
+        string deviceName = WasapiDevices.GetName(_device, _actualId);
+        try
+        {
+            Guid audioIid = AudioClientInterface;
+            nint client = 0;
+            Check(((delegate* unmanaged[Stdcall]<nint, Guid*, uint, nint, nint*, int>)Vtable(_device)[3])
+                (_device, &audioIid, 23, 0, &client), "打开音频设备");
+            _client = client;
+            var format = new WaveFormat { FormatTag = 3, Channels = 2, SampleRate = 48_000,
+                BytesPerSecond = 48_000 * 2 * 4, BlockAlign = 8, BitsPerSample = 32, ExtraSize = 0 };
+            uint flags = 0x88000000u | (loopback ? 0x00020000u : 0u);
+            Check(((delegate* unmanaged[Stdcall]<nint, int, uint, long, long, WaveFormat*, nint, int>)Vtable(_client)[3])
+                (_client, 0, flags, 1_000_000, 0, &format, 0), "初始化共享音频流");
+            uint bufferFrames = 0;
+            Check(((delegate* unmanaged[Stdcall]<nint, uint*, int>)Vtable(_client)[4])(_client, &bufferFrames), "读取音频缓冲区大小");
+            if (bufferFrames is 0 or > 192_000) throw new InvalidDataException("音频设备缓冲区大小不受支持。");
+            _packet = new float[checked((int)bufferFrames * 2)];
+            Guid captureIid = CaptureClientInterface;
+            nint capture = 0;
+            Check(((delegate* unmanaged[Stdcall]<nint, Guid*, nint*, int>)Vtable(_client)[14])
+                (_client, &captureIid, &capture), "打开音频采集服务");
+            _capture = capture;
+            // Start a silent shared render stream before loopback capture so the
+            // Windows audio engine emits continuous zero packets even while idle.
+            if (loopback) OpenSilenceKeepalive(&format);
+            Check(((delegate* unmanaged[Stdcall]<nint, int>)Vtable(_client)[10])(_client), "启动音频设备");
+            _running = true;
+            _lastDefaultCheck = Stopwatch.GetTimestamp();
+            actualChanged?.Invoke(_actualId, deviceName);
+        }
+        catch
+        {
+            CloseDevice();
+            throw;
+        }
+    }
+
+    private void OpenSilenceKeepalive(WaveFormat* format)
+    {
+        nint renderClient = 0;
+        nint renderService = 0;
+        try
+        {
+            Guid audioIid = AudioClientInterface;
+            int hr = ((delegate* unmanaged[Stdcall]<nint, Guid*, uint, nint, nint*, int>)Vtable(_device)[3])
+                (_device, &audioIid, 23, 0, &renderClient);
+            if (hr < 0 || renderClient == 0) return;
+            hr = ((delegate* unmanaged[Stdcall]<nint, int, uint, long, long, WaveFormat*, nint, int>)Vtable(renderClient)[3])
+                (renderClient, 0, 0x88000000u, 1_000_000, 0, format, 0);
+            if (hr < 0) { Release(ref renderClient); return; }
+            uint bufferFrames = 0;
+            hr = ((delegate* unmanaged[Stdcall]<nint, uint*, int>)Vtable(renderClient)[4])(renderClient, &bufferFrames);
+            if (hr < 0 || bufferFrames is 0 or > 192_000) { Release(ref renderClient); return; }
+            Guid renderIid = RenderClientInterface;
+            hr = ((delegate* unmanaged[Stdcall]<nint, Guid*, nint*, int>)Vtable(renderClient)[14])
+                (renderClient, &renderIid, &renderService);
+            if (hr < 0 || renderService == 0) { Release(ref renderService); Release(ref renderClient); return; }
+            _renderClient = renderClient;
+            _renderService = renderService;
+            _renderBufferFrames = bufferFrames;
+            renderClient = 0;
+            renderService = 0;
+            PumpSilenceKeepalive();
+            if (((delegate* unmanaged[Stdcall]<nint, int>)Vtable(_renderClient)[10])(_renderClient) < 0)
+                CloseSilenceKeepalive();
+        }
+        catch
+        {
+            Release(ref renderService);
+            Release(ref renderClient);
+        }
+    }
+
+    private void PumpSilenceKeepalive()
+    {
+        if (_renderClient == 0 || _renderService == 0 || _renderBufferFrames == 0) return;
+        uint padding = 0;
+        if (((delegate* unmanaged[Stdcall]<nint, uint*, int>)Vtable(_renderClient)[6])(_renderClient, &padding) < 0)
+            return;
+        if (padding >= _renderBufferFrames) return;
+        uint available = _renderBufferFrames - padding;
+        nint data = 0;
+        if (((delegate* unmanaged[Stdcall]<nint, uint, nint*, int>)Vtable(_renderService)[3])(_renderService, available, &data) < 0)
+            return;
+        _ = ((delegate* unmanaged[Stdcall]<nint, uint, uint, int>)Vtable(_renderService)[4])(_renderService, available, 2);
+    }
+
+    private void StopSilenceKeepalive()
+    {
+        if (_renderClient != 0) _ = ((delegate* unmanaged[Stdcall]<nint, int>)Vtable(_renderClient)[11])(_renderClient);
+    }
+
+    private void CloseSilenceKeepalive()
+    {
+        StopSilenceKeepalive();
+        Release(ref _renderService);
+        Release(ref _renderClient);
+        _renderBufferFrames = 0;
+    }
+
+    private void CloseDevice()
+    {
+        CloseSilenceKeepalive();
+        Release(ref _capture);
+        Release(ref _client);
+        Release(ref _device);
+        if (_packet is not null) Array.Clear(_packet);
+        _packet = null;
+        _packetFrames = _packetOffset = 0;
+        _haveDevicePosition = false;
+    }
+
+    private static nint* Vtable(nint instance)
+        => instance == 0 ? throw new InvalidOperationException("音频 COM 接口为空。") : *(nint**)instance;
+
+    private static void Check(int result, string operation)
+    {
+        if (result < 0) throw new IOException(operation + "失败，HRESULT 0x" + unchecked((uint)result).ToString("X8"));
+    }
+
+    private static void Release(ref nint instance)
+    {
+        nint value = instance;
+        instance = 0;
+        if (value != 0) _ = ((delegate* unmanaged[Stdcall]<nint, uint>)Vtable(value)[2])(value);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            if (_disposeFailure is not null) throw new IOException("WASAPI 资源释放未确认。", _disposeFailure);
+            return;
+        }
+        if (_ownerThread != 0 && _ownerThread != Environment.CurrentManagedThreadId)
+            throw new InvalidOperationException("WASAPI 接口必须在采集线程释放。");
+        _disposed = true;
+        // Native packet and device continuity still require validation on a real Windows endpoint.
+        _continuityKnown = false;
+        Exception? failure = null;
+        if (_running && _client != 0)
+        {
+            int result = ((delegate* unmanaged[Stdcall]<nint, int>)Vtable(_client)[11])(_client);
+            if (result < 0) failure = new IOException("停止音频设备失败，HRESULT 0x" + unchecked((uint)result).ToString("X8"));
+        }
+        CloseSilenceKeepalive();
+        Release(ref _capture);
+        Release(ref _client);
+        Release(ref _device);
+        Release(ref _enumerator);
+        if (_comInitialized) { CoUninitialize(); _comInitialized = false; }
+        if (_packet is not null) Array.Clear(_packet);
+        _packet = null;
+        if (failure is not null) { _disposeFailure = failure; throw failure; }
+    }
+}

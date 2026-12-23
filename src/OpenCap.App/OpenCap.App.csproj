@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <AssemblyName>OpenCap</AssemblyName>
+    <ApplicationIcon>Assets\opencap.ico</ApplicationIcon>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Assets\opencap.png" LogicalName="OpenCap.App.Assets.opencap.png" />
+    <EmbeddedResource Include="Assets\opencap-recording.png" LogicalName="OpenCap.App.Assets.opencap-recording.png" />
+    <Content Include="Assets\**" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="AwAUI.Desktop" />
+    <PackageReference Include="AwAUI.Desktop.Windows" />
+    <PackageReference Include="AwAUI.UI" />
+    <PackageReference Include="AwAUI.Icons.Lucide" />
+    <PackageReference Include="AwAUI.Arc" />
+    <PackageReference Include="AwAUI.Arc.Themes.Corners" />
+    <PackageReference Include="AwAUI.Arc.Markdown" />
+    <PackageReference Include="AwAUI.Arc.StreamMark" />
+    <ProjectReference Include="../OpenCap.Core/OpenCap.Core.csproj" />
+    <ProjectReference Include="../OpenCap.Media/OpenCap.Media.csproj" />
+    <ProjectReference Include="../OpenCap.Platform/OpenCap.Platform.csproj" />
+    <ProjectReference Include="../OpenCap.Platform.Windows/OpenCap.Platform.Windows.csproj" />
+    <ProjectReference Include="../OpenCap.Speech/OpenCap.Speech.csproj" />
+    <ProjectReference Include="../OpenCap.AI/OpenCap.AI.csproj" />
+  </ItemGroup>
+</Project>

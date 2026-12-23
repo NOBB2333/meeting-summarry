@@ -1,0 +1,14 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/OpenCap.Core/OpenCap.Core.csproj" />
+    <Project Path="src/OpenCap.Media/OpenCap.Media.csproj" />
+    <Project Path="src/OpenCap.Platform/OpenCap.Platform.csproj" />
+    <Project Path="src/OpenCap.Platform.Windows/OpenCap.Platform.Windows.csproj" />
+    <Project Path="src/OpenCap.Speech/OpenCap.Speech.csproj" />
+    <Project Path="src/OpenCap.AI/OpenCap.AI.csproj" />
+    <Project Path="src/OpenCap.App/OpenCap.App.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/OpenCap.Tests/OpenCap.Tests.csproj" />
+  </Folder>
+</Solution>

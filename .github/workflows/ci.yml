@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
+
+jobs:
+  build-and-test:
+    name: win-x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+          include-prerelease: true
+
+      - name: Restore solution
+        run: dotnet restore OpenCap.slnx
+
+      - name: Build solution (Release)
+        run: dotnet build OpenCap.slnx -c Release --no-restore
+
+      - name: Run unit and integration tests
+        run: dotnet test tests/OpenCap.Tests/OpenCap.Tests.csproj -c Release --no-build

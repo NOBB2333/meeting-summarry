@@ -1,0 +1,100 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version (without leading v, e.g. 4.0.0)
+        required: true
+        default: 4.0.0
+      flavor:
+        description: Build identity
+        type: choice
+        options: [Production, Development]
+        default: Production
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
+  VERSION: ${{ github.ref_type == 'tag' && github.ref_name || inputs.version }}
+  FLAVOR: ${{ github.ref_type == 'tag' && 'Production' || inputs.flavor }}
+
+jobs:
+  build-packages:
+    name: Build (${{ matrix.rid }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            rid: win-x64
+          - os: macos-15
+            rid: osx-arm64
+          - os: ubuntu-24.04
+            rid: linux-x64
+          - os: ubuntu-24.04-arm
+            rid: linux-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+          include-prerelease: true
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang zlib1g-dev libglib2.0-0t64 libfontconfig1 libice6 libsm6 libx11-6 libxcb1 libxcb-randr0 libxcb-xfixes0
+
+      - name: Install macOS workload
+        if: runner.os == 'macOS'
+        run: dotnet workload install macos
+
+      - name: Package Release (${{ matrix.rid }})
+        shell: pwsh
+        run: |
+          $v = $env:VERSION.TrimStart('v')
+          pwsh -File scripts/package-release.ps1 -Rid ${{ matrix.rid }} -Version $v -Flavor $env:FLAVOR -OutputDir dist
+
+      - name: Upload platform artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.rid }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish-github-release:
+    name: Publish GitHub Release
+    needs: build-packages
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all platform packages
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts-all
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt and publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd artifacts-all
+          sha256sum OpenCap4-* > SHA256SUMS.txt
+          ls -lh
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" --clobber OpenCap4-* SHA256SUMS.txt
+          else
+            gh release create "$TAG" --generate-notes --title "OpenCap $TAG" OpenCap4-* SHA256SUMS.txt
+          fi

@@ -1,0 +1,243 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace OpenCap.Core.Simple;
+
+public sealed class SimpleSegment
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N")[..8];
+    public long StartMs { get; set; }
+    public long EndMs { get; set; }
+    public string Speaker { get; set; } = "";
+    public string Text { get; set; } = "";
+    /// <summary>When true, excluded from trimmed Capwise-style FFmpeg exports.</summary>
+    public bool Deleted { get; set; }
+
+    [JsonIgnore]
+    public string TimeLabel => FormatTime(StartMs);
+
+    public static string FormatTime(long ms)
+    {
+        if (ms < 0) ms = 0;
+        var ts = TimeSpan.FromMilliseconds(ms);
+        return ts.TotalHours >= 1
+            ? $"{(int)ts.TotalHours:D2}:{ts.Minutes:D2}:{ts.Seconds:D2}"
+            : $"{ts.Minutes:D2}:{ts.Seconds:D2}";
+    }
+}
+
+public sealed class MeetingMeta
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N")[..12];
+    public string Title { get; set; } = "";
+    public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.Now;
+    public double DurationSeconds { get; set; }
+    public string MediaFileName { get; set; } = "";
+    public string SourceKind { get; set; } = "recording"; // recording | imported
+    public long FileSizeBytes { get; set; }
+    public List<string> Tags { get; set; } = [];
+    public string FolderPath { get; set; } = "";
+
+    [JsonIgnore]
+    public string MediaPath => string.IsNullOrWhiteSpace(MediaFileName) || string.IsNullOrWhiteSpace(FolderPath)
+        ? ""
+        : Path.Combine(FolderPath, MediaFileName);
+
+    [JsonIgnore]
+    public string DurationLabel => SimpleSegment.FormatTime((long)(DurationSeconds * 1000));
+
+    [JsonIgnore]
+    public string SizeLabel => FileSizeBytes >= 1_073_741_824
+        ? $"{FileSizeBytes / 1_073_741_824.0:F2} GB"
+        : FileSizeBytes >= 1_048_576
+            ? $"{FileSizeBytes / 1_048_576.0:F1} MB"
+            : FileSizeBytes >= 1024 ? $"{FileSizeBytes / 1024.0:F0} KB" : $"{FileSizeBytes} B";
+}
+
+public sealed record MeetingDetail(
+    MeetingMeta Meta,
+    List<SimpleSegment> Segments,
+    string SummaryMarkdown,
+    string Notes);
+
+/// <summary>
+/// Dead-simple, reliable folder-per-meeting store:
+///   &lt;LibraryDir&gt;/2026-12-22_23-30-00_Title/
+///     meeting.json | recording.mp4/.m4a | transcript.json | summary.md | notes.txt
+/// Zero lock files, zero POSIX rename journals, zero legacy recovery baggage.
+/// </summary>
+public sealed class MeetingStore
+{
+    private static readonly JsonSerializerOptions JsonOpts = new()
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+    };
+
+    public string LibraryDir { get; set; }
+
+    public MeetingStore(string libraryDir)
+    {
+        LibraryDir = libraryDir;
+    }
+
+    public List<MeetingMeta> ListMeetings()
+    {
+        if (string.IsNullOrWhiteSpace(LibraryDir) || !Directory.Exists(LibraryDir))
+            return [];
+
+        var list = new List<MeetingMeta>();
+        foreach (string dir in Directory.EnumerateDirectories(LibraryDir))
+        {
+            string name = Path.GetFileName(dir);
+            if (name.StartsWith('.')) continue;
+
+            string metaPath = Path.Combine(dir, "meeting.json");
+            if (File.Exists(metaPath))
+            {
+                try
+                {
+                    MeetingMeta? meta = JsonSerializer.Deserialize(File.ReadAllText(metaPath), SimpleJsonContext.Default.MeetingMeta);
+                    if (meta is not null)
+                    {
+                        meta.FolderPath = dir;
+                        if (string.IsNullOrWhiteSpace(meta.Title)) meta.Title = name;
+                        if (!string.IsNullOrWhiteSpace(meta.MediaFileName) && File.Exists(meta.MediaPath))
+                            meta.FileSizeBytes = new FileInfo(meta.MediaPath).Length;
+                        list.Add(meta);
+                        continue;
+                    }
+                }
+                catch { /* fall through to auto-detect */ }
+            }
+
+            // Auto-discover plain folders containing a media file or transcript.json
+            string? media = FindPrimaryMedia(dir);
+            if (media is not null || File.Exists(Path.Combine(dir, "transcript.json")))
+            {
+                var info = new DirectoryInfo(dir);
+                list.Add(new MeetingMeta
+                {
+                    Id = name,
+                    Title = name,
+                    CreatedAt = info.CreationTime,
+                    FolderPath = dir,
+                    MediaFileName = media is null ? "" : Path.GetFileName(media),
+                    FileSizeBytes = media is null ? 0 : new FileInfo(media).Length
+                });
+            }
+        }
+
+        return list.OrderByDescending(m => m.CreatedAt).ToList();
+    }
+
+    public MeetingMeta CreateMeeting(string title, string? sourceMediaPath = null, bool copyMedia = false, double durationSeconds = 0, string sourceKind = "recording")
+    {
+        Directory.CreateDirectory(LibraryDir);
+        string safe = SanitizeName(string.IsNullOrWhiteSpace(title) ? "未命名会议" : title);
+        string stamp = DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss");
+        string folder = EnsureUniqueDir(Path.Combine(LibraryDir, $"{stamp}_{safe}"));
+        Directory.CreateDirectory(folder);
+
+        string mediaFileName = "";
+        long fileSize = 0;
+        if (!string.IsNullOrWhiteSpace(sourceMediaPath) && File.Exists(sourceMediaPath))
+        {
+            string ext = Path.GetExtension(sourceMediaPath);
+            mediaFileName = "recording" + (string.IsNullOrEmpty(ext) ? ".mp4" : ext);
+            string dest = Path.Combine(folder, mediaFileName);
+            if (copyMedia)
+                File.Copy(sourceMediaPath, dest, overwrite: true);
+            else if (!string.Equals(Path.GetFullPath(sourceMediaPath), Path.GetFullPath(dest), StringComparison.OrdinalIgnoreCase))
+                File.Move(sourceMediaPath, dest, overwrite: true);
+            fileSize = new FileInfo(dest).Length;
+        }
+
+        var meta = new MeetingMeta
+        {
+            Title = string.IsNullOrWhiteSpace(title) ? stamp : title.Trim(),
+            CreatedAt = DateTimeOffset.Now,
+            DurationSeconds = durationSeconds,
+            MediaFileName = mediaFileName,
+            SourceKind = sourceKind,
+            FileSizeBytes = fileSize,
+            FolderPath = folder
+        };
+        SaveMeta(meta);
+        return meta;
+    }
+
+    public MeetingDetail LoadDetail(MeetingMeta meta)
+    {
+        var segments = new List<SimpleSegment>();
+        string txPath = Path.Combine(meta.FolderPath, "transcript.json");
+        if (File.Exists(txPath))
+        {
+            try
+            {
+                segments = JsonSerializer.Deserialize(File.ReadAllText(txPath), SimpleJsonContext.Default.ListSimpleSegment) ?? [];
+            }
+            catch { }
+        }
+        string summaryPath = Path.Combine(meta.FolderPath, "summary.md");
+        string summary = File.Exists(summaryPath) ? File.ReadAllText(summaryPath) : "";
+        string notesPath = Path.Combine(meta.FolderPath, "notes.txt");
+        string notes = File.Exists(notesPath) ? File.ReadAllText(notesPath) : "";
+        return new MeetingDetail(meta, segments, summary, notes);
+    }
+
+    public void SaveMeta(MeetingMeta meta) => WriteAtomic(Path.Combine(meta.FolderPath, "meeting.json"), JsonSerializer.Serialize(meta, SimpleJsonContext.Utf8.MeetingMeta));
+    public void SaveTranscript(MeetingMeta meta, IReadOnlyList<SimpleSegment> segments)
+        => WriteAtomic(Path.Combine(meta.FolderPath, "transcript.json"), JsonSerializer.Serialize(segments as List<SimpleSegment> ?? segments.ToList(), SimpleJsonContext.Utf8.ListSimpleSegment));
+    public void SaveSummary(MeetingMeta meta, string markdown) => WriteAtomic(Path.Combine(meta.FolderPath, "summary.md"), markdown);
+    public void SaveNotes(MeetingMeta meta, string notes) => WriteAtomic(Path.Combine(meta.FolderPath, "notes.txt"), notes);
+
+    public MeetingMeta RenameMeeting(MeetingMeta meta, string newTitle)
+    {
+        meta.Title = newTitle.Trim();
+        SaveMeta(meta);
+        return meta;
+    }
+
+    public void DeleteMeeting(MeetingMeta meta)
+    {
+        if (!string.IsNullOrWhiteSpace(meta.FolderPath) && Directory.Exists(meta.FolderPath))
+            Directory.Delete(meta.FolderPath, recursive: true);
+    }
+
+    private static string? FindPrimaryMedia(string dir)
+    {
+        foreach (string ext in new[] { "*.mp4", "*.m4a", "*.mkv", "*.mov", "*.wav", "*.mp3" })
+        {
+            string? found = Directory.EnumerateFiles(dir, ext).FirstOrDefault();
+            if (found is not null) return found;
+        }
+        return null;
+    }
+
+    private static void WriteAtomic(string path, string content)
+    {
+        string tmp = path + ".tmp";
+        File.WriteAllText(tmp, content);
+        File.Move(tmp, path, overwrite: true);
+    }
+
+    private static string EnsureUniqueDir(string basePath)
+    {
+        if (!Directory.Exists(basePath)) return basePath;
+        for (int i = 2; i < 1000; i++)
+        {
+            string candidate = $"{basePath}_{i}";
+            if (!Directory.Exists(candidate)) return candidate;
+        }
+        return basePath + "_" + Guid.NewGuid().ToString("N")[..4];
+    }
+
+    private static string SanitizeName(string name)
+    {
+        char[] invalid = Path.GetInvalidFileNameChars();
+        string cleaned = new(name.Trim().Select(c => invalid.Contains(c) || c == ' ' ? '_' : c).ToArray());
+        return cleaned.Length > 40 ? cleaned[..40] : cleaned;
+    }
+}

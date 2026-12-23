@@ -1,0 +1,19 @@
+<Project>
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AnalysisLevel>latest</AnalysisLevel>
+    <EnableNETAnalyzers>true</EnableNETAnalyzers>
+    <Deterministic>true</Deterministic>
+    <!-- A plain build remains isolated from production and from OpenCap 3.x. -->
+    <OpenCapBuildFlavor Condition="'$(OpenCapBuildFlavor)' == ''">Development</OpenCapBuildFlavor>
+    <DefineConstants Condition="'$(OpenCapBuildFlavor)' == 'Production'">$(DefineConstants);OPENCAP_PRODUCTION</DefineConstants>
+  </PropertyGroup>
+  <Target Name="ValidateOpenCapBuildFlavor" BeforeTargets="PrepareForBuild"
+          Condition="'$(OpenCapBuildFlavor)' != 'Development' and '$(OpenCapBuildFlavor)' != 'Production'">
+    <Error Text="OpenCapBuildFlavor must be Development or Production." />
+  </Target>
+</Project>
